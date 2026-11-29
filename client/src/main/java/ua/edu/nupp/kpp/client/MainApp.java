@@ -7,6 +7,7 @@ import javafx.scene.Scene;
 import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
 import javafx.scene.control.ComboBox;
+import javafx.scene.control.ProgressBar;
 import javafx.scene.control.Label;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
@@ -18,7 +19,9 @@ import javafx.scene.layout.HBox;
 import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
 
+import java.util.logging.Level;
 import java.util.logging.Logger;
+
 
 public class MainApp extends Application {
     private static final Logger LOG = Logger.getLogger(MainApp.class.getName());
@@ -37,7 +40,9 @@ public class MainApp extends Application {
     private final TextField vehicleRouteId = new TextField();
     private final TextField vehicleBoard = new TextField();
     private final TextField vehicleLicense = new TextField();
-    private final Label csvStatus = new Label();
+    private final Button importButton = new Button("Імпортувати CSV");
+    private final ProgressBar importProgress = new ProgressBar(0);
+    private final Label importStatus = new Label("CSV не імпортовано");
 
     /// --- Інцидент ---
     private final TableView<Incident> incidentTable = new TableView<>();
@@ -149,14 +154,12 @@ public class MainApp extends Application {
         Button ref = new Button("Оновити");
         ref.setOnAction(e -> safe(this::refreshVehicles));
 
-
-        Button csvTest = new Button("CSV: передати 1 рядок (тест)");
-        csvTest.setOnAction(e -> safe(this::importFirstCsvRow));
+        importButton.setOnAction(e -> startImport());
 
         return page(vehicleTable,
                 form("ID маршруту", vehicleRouteId, "Бортовий номер", vehicleBoard, "Державний номер", vehicleLicense),
                 new HBox(8, add, upd, del, ref),
-                new HBox(8, csvTest, csvStatus));
+                new HBox(8, importButton, importProgress, importStatus));
     }
 
     private Vehicle readVehicle(Long id) {
@@ -168,13 +171,40 @@ public class MainApp extends Application {
         return v;
     }
 
-    /** CSV → рядок → клієнтський Vehicle → HttpIncidentClient → POST → сервер → MySQL. */
-    private void importFirstCsvRow() throws Exception {
-        Vehicle v = CsvVehicleReader.readFirstVehicle(CsvVehicleReader.DEFAULT_PATH);
-        api.addVehicle(v);
-        csvStatus.setText("Передано серверу: борт " + v.getBoardNumber());
-        LOG.info("CSV: передано серверу транспортний засіб " + v.getBoardNumber());
-        refreshVehicles();
+    private void startImport() {
+        ImportVehicleTask task = new ImportVehicleTask(CsvVehicleReader.DEFAULT_PATH, api);
+
+        importButton.setDisable(true);
+        importProgress.progressProperty().bind(task.progressProperty());
+        importStatus.textProperty().bind(task.messageProperty());
+
+        task.setOnSucceeded(e -> {
+            unbindImport();
+            importStatus.setText("Готово. Імпортовано: " + task.getValue());
+            safe(this::refreshVehicles); // дані беремо із сервера, а не додаємо локально
+        });
+        task.setOnFailed(e -> {
+            unbindImport();
+            Throwable ex = task.getException();
+            LOG.log(Level.WARNING, "Імпорт CSV завершився помилкою", ex);
+            importStatus.setText("Помилка імпорту. Частина записів могла бути збережена.");
+            showError(ex);
+            safe(this::refreshVehicles);
+        });
+        task.setOnCancelled(e -> {
+            unbindImport();
+            importStatus.setText("Імпорт скасовано; частина записів могла бути збережена.");
+        });
+
+        Thread thread = new Thread(task, "csv-import");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private void unbindImport() {
+        importProgress.progressProperty().unbind();
+        importStatus.textProperty().unbind();
+        importButton.setDisable(false);
     }
 
     /// ================= Інцидент =================
@@ -212,7 +242,6 @@ public class MainApp extends Application {
         Button ref = new Button("Оновити");
         ref.setOnAction(e -> safe(this::refreshIncidents));
 
-        // Клієнт лише передає бажаний стан; допустимість переходу вирішує IncidentService.
         Button transition = new Button("Змінити стан");
         transition.setOnAction(e -> safe(() -> {
             Incident i = selected(incidentTable);
@@ -269,11 +298,11 @@ public class MainApp extends Application {
         t.setId(id);
         t.setIncidentId(longValue(taskIncidentId, "ID інциденту"));
         t.setDescription(taskDescription.getText().trim());
-        t.setPlannedDate(taskPlannedDate.getText().trim()); /// plannedDate залишається String
+        t.setPlannedDate(taskPlannedDate.getText().trim()); // plannedDate залишається String
         return t;
     }
 
-    /// ================= refresh: дані завжди беруться із сервера =================
+    // ================= refresh: дані завжди беруться із сервера =================
 
     private void refreshRoutes() {
         routeTable.setItems(FXCollections.observableArrayList(api.getRoutes()));
@@ -298,9 +327,8 @@ public class MainApp extends Application {
         refreshTasks();
     }
 
-    /// ================= допоміжні методи =================
+    // ================= допоміжні методи =================
 
-    /** Єдина точка обробки помилок: журнал + стандартне вікно Alert замість stack trace. */
     private void safe(ThrowingAction action) {
         try {
             action.run();
@@ -315,8 +343,8 @@ public class MainApp extends Application {
         void run() throws Exception;
     }
 
-    private void showError(Exception e) {
-        Alert a = new Alert(Alert.AlertType.ERROR, String.valueOf(e.getMessage()));
+    private void showError(Throwable e) {
+        Alert a = new Alert(Alert.AlertType.ERROR, e == null ? "Помилка" : String.valueOf(e.getMessage()));
         a.setHeaderText("Помилка");
         a.showAndWait();
     }
@@ -352,7 +380,6 @@ public class MainApp extends Application {
         return c;
     }
 
-    /** Форма «підпис — поле» у рядок. Аргументи: підпис1, поле1, підпис2, поле2, ... */
     private static HBox form(Object... labelAndField) {
         HBox box = new HBox(8);
         for (int i = 0; i < labelAndField.length; i += 2) {
